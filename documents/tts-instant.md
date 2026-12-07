@@ -252,6 +252,80 @@ tts = create_instant_synthesizer(
 )
 ```
 
+## Aniwaffle
+
+Aniwaffle returns raw 16-bit PCM, which `AudioConverter.pcm_to_wave` wraps in a WAV header
+without `ffmpeg`. Keep its `input_sample_rate` in step with `output_format`.
+
+Aniwaffle reads tags written inline in the text, such as the emotion span
+`<happy>…</happy>` and the sound `[laughing]`, and rejects a request containing an unknown or
+unclosed tag. AIAvatarKit splits a reply into sentences before synthesis, so a span the LLM
+writes can arrive unclosed. The code below therefore removes emotion and delivery tags from
+the voice text and skips a sentence that held nothing else, such as a trailing `</happy>`.
+It keeps sound tags and escapes every other `[`, `<` and `\`.
+
+The emotion comes from the [`<face name="..." />`](avatar.md#telling-the-model-what-to-emit)
+tag instead: the `request_maker` wraps the sentence in the emotion that `style_mapper` picks.
+Faces without an entry, such as `neutral`, are spoken without a tag. The other emotions are
+`afraid`, `disgusted`, `surprised`, and `embarrassed`.
+
+```python
+import re
+
+import httpx
+
+from aiavatar.sts.tts import AudioConverter, create_instant_synthesizer
+
+ANIWAFFLE_URL = "https://aniwaffle.com"
+SPAN_TAGS = "happy|sad|angry|afraid|disgusted|surprised|embarrassed|whispering|shouting"
+SOUND_TAGS = "sighing|gasping|sniffing|laughing|groaning|crying|coughing"
+
+def make_aniwaffle_request(text: str, style_info: dict, language: str):
+    # Read [, < and \ as written, except sound tags such as [laughing]
+    text = re.sub(rf"\\|<|\[(?!(?:{SOUND_TAGS})\])", r"\\\g<0>", text)
+    if emotion := aniwaffle_tts.parse_style(style_info):
+        text = f"<{emotion}>{text}</{emotion}>"
+
+    return httpx.Request(
+        method="POST",
+        url=f"{ANIWAFFLE_URL}/v1/tts",
+        headers={"Authorization": f"Bearer {ANIWAFFLE_API_KEY}"},
+        json={
+            "text": text,
+            "voice_id": "builtin_voice_062",   # Nagi; GET /v1/voices lists the others
+            # "waffle:0.1-flash-preview" starts sooner, with more restrained emotion.
+            # Use it with https://jp.aniwaffle.com for listeners in Japan.
+            "model": "waffle:0.1-preview",
+            "output_format": "pcm_48000",
+            "realtime": True                   # Realtime priority, billed at a higher rate
+        }
+    )
+
+aniwaffle_tts = create_instant_synthesizer(
+    request_maker=make_aniwaffle_request,
+    response_parser=AudioConverter(input_sample_rate=48000).pcm_to_wave,
+    style_mapper={
+        '<face name="joy"': "happy",
+        '<face name="fun"': "happy",
+        '<face name="angry"': "angry",
+        '<face name="sorrow"': "sad"
+    }
+)
+
+# Remove emotion and delivery tags the LLM wrote. A sentence left empty, such as a trailing
+# </happy>, is skipped here, because a request_maker cannot skip the request.
+generate_speech = aniwaffle_tts.generate
+
+async def generate_without_span_tags(text: str, style_info: dict = None, language: str = None):
+    text = re.sub(rf"</?(?:{SPAN_TAGS})>|\[(?:{SPAN_TAGS})\]", "", text)
+    return await generate_speech(text, style_info, language) if text.strip() else b""
+
+aniwaffle_tts.generate = generate_without_span_tags
+```
+
+→ [Aniwaffle API reference](https://aniwaffle.com/docs/api-tts) ·
+[Emotion and sound tags](https://aniwaffle.com/docs/emotion-tags)
+
 ## Writing a synthesizer class instead
 
 When a service needs more than a request and a response — connection pooling of its own,
